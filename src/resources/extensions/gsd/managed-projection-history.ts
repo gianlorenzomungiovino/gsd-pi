@@ -1764,10 +1764,15 @@ function retainFailedExchangeEvidence(
   error: unknown,
   _directory: boolean,
 ): void {
-  // Only deterministic identity contradictions convert to retained evidence.
-  // Transient classes (EBUSY / sharing violation / EXDEV) keep the entry and
-  // rethrow so the existing outer retry schedules keep ownership.
-  if (!isDeterministicExchangeIdentityError(error)) return;
+  // Deterministic identity contradictions and structural native rejections
+  // (#2648 family, M001/S01) convert to retained evidence: a structural
+  // rejection — the bare path-less wording of pre-#2648 addon builds or the
+  // path-bearing build — never resolves by retrying, so keeping the entry
+  // wedges every later projection open forever. Transient classes (EBUSY /
+  // sharing violation / EXDEV) keep the entry and rethrow so the existing
+  // outer retry schedules keep ownership.
+  if (!isDeterministicExchangeIdentityError(error)
+    && !isStructuralProjectionRootError(error)) return;
   retireExchangeWithRetainedEvidence(handle, mutation);
 }
 
@@ -2196,12 +2201,14 @@ function recoverManagedProjectionMutations(
       // retired target still fails loud through the unresolved-evidence
       // conflict gate in beginManagedProjectionMutation.
       if (isRetiredProjectionExchangeError(error)) continue;
-      // A transient class (EBUSY / sharing violation / os error 32) keeps the
-      // entry for the existing outer retry schedules, but a count persisted
-      // across restarts bounds the retries: an entry whose exchange replay
-      // fails deterministically every time must escalate to retained evidence
-      // instead of wedging every projection open forever (#2108).
-      if (!isTransientProjectionRootLockError(error)) throw error;
+      // The count persisted across restarts bounds EVERY failing replay:
+      // a transient class (EBUSY / sharing violation / os error 32) keeps
+      // the entry for the existing outer retry schedules, and deterministic
+      // failures that exchange-path retention did not retire on the spot
+      // (#2193 identity contradictions, #2648 structural rejections) feed
+      // the same bound instead of rethrowing unbounded. An entry whose
+      // replay fails every time must escalate to retained evidence rather
+      // than wedge every projection open forever (#2108).
       mutation.replayFailureCount = (mutation.replayFailureCount ?? 0) + 1;
       if (mutation.replayFailureCount >= MANAGED_PROJECTION_REPLAY_FAILURE_LIMIT) {
         try {

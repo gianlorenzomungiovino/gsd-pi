@@ -91,11 +91,17 @@ function toResolveSpecifier(target, context) {
     return target;
   }
   const parent = context.parentURL ?? '';
-  const needsFilesystemPath =
-    isJitiCjsParent(context) ||
-    parent.includes('/dist-test/') ||
-    parent.includes('/dist/') ||
-    parent.endsWith('.cjs');
+  // CJS consumers (require(), including jiti shims and .cjs files) take a
+  // bare filesystem path; ESM parents must keep the file URL: Node's ESM
+  // loader rejects Windows drive-letter paths ("D:\..." parses as protocol
+  // 'd:', ERR_UNSUPPORTED_ESM_URL_SCHEME), which wedged every dist-test
+  // import of a workspace package on Windows. POSIX absolute paths happened
+  // to work, which is why CI (Linux) never surfaced this.
+  const isCjsContext = Array.isArray(context.conditions)
+    && context.conditions.includes('require');
+  const needsFilesystemPath = isCjsContext
+    || isJitiCjsParent(context)
+    || parent.endsWith('.cjs');
   return needsFilesystemPath ? fileURLToPath(target) : target;
 }
 
