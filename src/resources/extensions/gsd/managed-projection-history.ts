@@ -152,7 +152,10 @@ interface PersistedManagedProjectionMutation {
 
 // Retire a journal entry to retained evidence once its exchange replay has
 // failed transiently this many times: projections are regenerable from the
-// DB, so a bounded retry beats replaying forever.
+// DB, so a bounded retry beats replaying forever. The same bound guards the
+// evidence-resolution replay (M001/S04): a resolution record that cannot
+// converge retires to retained evidence after this many failures instead of
+// re-generating its journaled artifacts at every managed open.
 const MANAGED_PROJECTION_REPLAY_FAILURE_LIMIT = 3;
 
 interface PersistedProjectionExchange {
@@ -206,6 +209,12 @@ interface UnboundProjectionEvidenceResolution {
   exchangePath: string | null;
   exchangeIdentity: string | null;
   resolvedViaCopyFallback?: boolean;
+  // Consecutive replay failures of this resolution's native protocol,
+  // persisted so the count survives process restarts; once the shared replay
+  // bound is reached the record retires to retained evidence instead of
+  // re-throwing on every managed open and re-generating its artifacts forever
+  // (#2108 semantics applied to the resolution journal, M001/S04).
+  replayFailureCount?: number;
   phase: "prepared" | "guarded" | "published" | "deleting";
 }
 
@@ -349,7 +358,13 @@ export function isExhaustedTransientProjectionSharingError(error: unknown): bool
 // Structural native rejections (#2648): the lock refused a node inside the
 // projection root — a directory where a file belongs, a reparse point, a
 // device. Unlike the transient sharing-violation family these never resolve
-// by retrying and must never feed the health latch: writes stay fail-closed.
+// by retrying: within a single open the write paths stay fail-closed (the
+// exhausted-sharing degradation never engages for them), but repeated
+// consecutive rejections DO feed the wrapper-level health latch
+// (packages/native/src/file-identity), so after the bound every gated
+// consumer degrades to its plain-fs fallback — which the M001/S04
+// directory-aware resolution protocol and the bounded resolution retirement
+// make competent for exactly the wedge shapes these contradictions describe.
 // Matched on the stable leading phrase, which path-bearing engine builds keep
 // verbatim, plus the named control-file obstruction raised below.
 export function isStructuralProjectionRootError(error: unknown): boolean {
@@ -2596,12 +2611,19 @@ function restageEvidenceResolutionExchange(
   const evidenceParent = dirname(evidence.evidencePath).replaceAll("\\", "/");
   const prefix = evidenceParent === "." ? "" : `${evidenceParent}/`;
 
+  // The record's scope is the artifact's own on-disk kind, never the parent
+  // evidence's scope: a stray or drifted placeholder can be a directory where
+  // the parent record claims a file (and vice versa), and recording the wrong
+  // scope makes every later digest over the artifact throw the deterministic
+  // "unbound projection evidence kind changed" contradiction during replay —
+  // the M001/S04 wedge shape where a directory exchange placeholder sat where
+  // the protocol claimed a regular file.
   if (handle.pathExists(paths.exchangePath) && resolution.exchangeIdentity === null) {
     recordUnboundProjectionEvidence(handle, {
       evidencePath: paths.exchangePath,
       kind: "quarantine",
       logicalPath: evidence.logicalPath,
-      scope: evidence.scope,
+      scope: handle.pathKind(paths.exchangePath) === "directory" ? "tree" : "file",
     });
     resolution.exchangePath = `${prefix}.gsd-projection-exchange-${randomUUID()}`;
     resolution.exchangeIdentity = null;
@@ -2612,7 +2634,7 @@ function restageEvidenceResolutionExchange(
       evidencePath: resolution.guardPath,
       kind: "quarantine",
       logicalPath: evidence.logicalPath,
-      scope: evidence.scope,
+      scope: handle.pathKind(resolution.guardPath) === "directory" ? "tree" : "file",
     });
     resolution.guardPath = `${prefix}.gsd-projection-remove-${randomUUID()}`;
     resolution.guardIdentity = null;
@@ -2631,7 +2653,6 @@ function finalizeEvidenceGuardFromCopy(
       handle,
       paths.exchangePath,
       resolution.exchangeIdentity,
-      false,
     );
   }
   resolution.exchangeIdentity = null;
@@ -2724,13 +2745,23 @@ function persistResolvingEvidence(handle: ProjectionRootIdentityLock, evidence: 
   );
 }
 
+// Removes a resolution-protocol artifact pinned to its journaled identity. The
+// kind flag describes the node as it actually is on disk, not the slot the
+// protocol meant to occupy: a tree-scope resolution prepares its guard and
+// exchange placeholders as directory placeholders, and a drifted or
+// externally re-placed artifact can carry either kind. removeFileViaGuardExact
+// refuses a kind mismatch with the deterministic structural contradiction
+// "unsupported node while deleting projection child" — a refusal no retry
+// resolves — even though the identity and digest guards already pin the exact
+// node (M001/S04 wedge: the real store held a directory placeholder where the
+// protocol claimed a regular file).
 function removeResolutionPath(
   handle: ProjectionRootIdentityLock,
   path: string,
   identity: string,
-  tree: boolean,
 ): void {
   if (handle.pathExists(path)) {
+    const tree = handle.pathKind(path) === "directory";
     handle.removeFileViaGuardExact(
       path,
       identity,
@@ -2854,7 +2885,6 @@ function moveEvidenceIntoGuard(
       handle,
       evidence.evidencePath,
       resolution.currentIdentity,
-      evidence.scope === "tree",
     );
     return finalizeEvidenceGuardFromCopy(handle, evidence, paths);
   }
@@ -2864,7 +2894,6 @@ function moveEvidenceIntoGuard(
     handle,
     evidence.evidencePath,
     resolution.guardIdentity!,
-    evidence.scope === "tree",
   );
   resolution.guardIdentity = resolution.currentIdentity;
   resolution.phase = "guarded";
@@ -2889,7 +2918,7 @@ function publishEvidenceDestination(
         || handle.pathIdentity(staging) !== resolution.stagingIdentity) {
         throw new Error("unbound projection evidence staging identity changed");
       }
-      removeResolutionPath(handle, staging, resolution.stagingIdentity, true);
+      removeResolutionPath(handle, staging, resolution.stagingIdentity);
       resolution.stagingIdentity = null;
       persistResolvingEvidence(handle, evidence);
     }
@@ -2938,7 +2967,7 @@ function publishEvidenceDestination(
     } else if (projectionContentDigest(handle, destination, "tree") !== resolution.contentDigest) {
       throw new Error("unbound projection evidence destination already contains different content");
     } else {
-      removeResolutionPath(handle, staging, resolution.stagingIdentity, true);
+      removeResolutionPath(handle, staging, resolution.stagingIdentity);
     }
     resolution.stagingIdentity = null;
   }
@@ -3270,6 +3299,49 @@ function applyEvidenceResolution(
   }
 }
 
+// The bounded escalation of a resolution record whose native replay cannot
+// converge (M001/S04): settle the record's journaled artifacts first —
+// bytes-holding ones become their own reviewable records and verified-empty
+// journal-bound placeholders are removed, so later replays stop
+// re-generating them — then return the record to `retained` over the bytes
+// actually on disk. A record whose evidence path is gone drops without losing
+// reviewability: any surviving bytes are settled in the artifact records
+// above. The managed open converges instead of re-throwing, and the
+// unresolved-evidence conflict gate keeps the affected target fail-closed
+// until /gsd doctor resolves the retained rows. The record is deliberately
+// NOT added to the recovery loop's converged set: its retained rewrite must
+// survive the loop's final index write, exactly like the #2856
+// returned-to-review path.
+function retireResolutionReplay(
+  handle: ProjectionRootIdentityLock,
+  evidence: UnboundProjectionEvidence,
+): void {
+  reconcilePreparedArtifacts(handle, evidence);
+  const entries = readUnboundProjectionEvidence(handle);
+  if (handle.pathExists(evidence.evidencePath)) {
+    writeUnboundProjectionEvidence(
+      handle,
+      entries.map((entry) => entry.evidenceId === evidence.evidenceId
+        ? {
+            evidenceId: entry.evidenceId,
+            evidencePath: entry.evidencePath,
+            evidenceIdentity: handle.pathIdentity(evidence.evidencePath),
+            contentDigest: projectionContentDigest(handle, evidence.evidencePath, entry.scope),
+            kind: entry.kind,
+            logicalPath: entry.logicalPath,
+            scope: entry.scope,
+            transition: "retained" as const,
+          }
+        : entry),
+    );
+    return;
+  }
+  writeUnboundProjectionEvidence(
+    handle,
+    entries.filter((entry) => entry.evidenceId !== evidence.evidenceId),
+  );
+}
+
 function recoverEvidenceResolutions(handle: ProjectionRootIdentityLock): void {
   const entries = readUnboundProjectionEvidence(handle);
   let changed = false;
@@ -3288,7 +3360,27 @@ function recoverEvidenceResolutions(handle: ProjectionRootIdentityLock): void {
       // moved bytes: the final write below folds the persisted index back in
       // (companion records included), and the assessment continues — the
       // record settles through normal review.
-      if (!isEvidenceReturnedToReviewError(error)) throw error;
+      if (!isEvidenceReturnedToReviewError(error)) {
+        // A resolution whose native replay cannot converge must not rethrow on
+        // every managed open forever: each replay re-prepares its journaled
+        // artifacts, and the deterministic marker paths make every attempt
+        // recreate the same placeholders — the store re-generates the same
+        // unbound evidence at every open (the M001/S04 wedge shape). The
+        // bounded-retry semantics of the journal entries (#2108) apply here
+        // too: persist the failure count on the record and, once the shared
+        // bound is reached, retire the record to retained evidence so the
+        // open converges and the rows stay reviewable through /gsd doctor.
+        const resolution = evidence.resolution;
+        if (resolution === undefined) throw error;
+        resolution.replayFailureCount = (resolution.replayFailureCount ?? 0) + 1;
+        if (resolution.replayFailureCount >= MANAGED_PROJECTION_REPLAY_FAILURE_LIMIT) {
+          retireResolutionReplay(handle, evidence);
+          changed = true;
+          continue;
+        }
+        persistResolvingEvidence(handle, evidence);
+        throw error;
+      }
       changed = true;
     }
   }
