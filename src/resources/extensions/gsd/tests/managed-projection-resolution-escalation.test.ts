@@ -31,6 +31,7 @@ import {
 
 import {
   _setUnboundEvidenceExchangeFaultForTest,
+  loadManagedProjectionPaths,
   loadUnboundProjectionEvidence,
   loadUnboundProjectionEvidenceLockFree,
 } from "../managed-projection-history.ts";
@@ -233,6 +234,89 @@ test("a stray directory exchange placeholder is retained under its own kind", { 
   assert.equal(existsSync(join(rootPath, guardPath)), false);
   const strays = readdirSync(join(rootPath, "notes")).filter((name) => name.startsWith(".gsd-projection-"));
   assert.deepEqual(strays, [".gsd-projection-exchange-00000000-0000-0000-0000-00000000000b"]);
+});
+
+// M001/S04 T09 fixture real-state: the exact wedged store shape from the
+// field report — a pending remove-tree journal entry with exchangeState and
+// RESIDUAL empty directory nodes at the quarantine and exchange-guard paths
+// (the pre-fix protocol generation left directories where later replays may
+// demand placeholder kinds). The managed open must converge: the entry
+// retires (with the residual nodes either removed or retained as reviewable
+// evidence), a second open neither rethrows nor re-generates anything.
+test("the real-store wedged state (journal entry + residual directory nodes) converges", { skip: !isProjectionRootIdentityLockAvailable() }, (t) => {
+  const base = mkdtempSync(join(tmpdir(), "gsd-real-state-wedge-"));
+  t.after(() => cleanupFixture(base));
+  const rootPath = join(base, ".gsd");
+  mkdirSync(join(rootPath, "migration", "projection-mutations"), { recursive: true });
+  // The legacy tree the interrupted remove-tree exchange was removing.
+  mkdirSync(join(rootPath, "milestones.migrating"), { recursive: true });
+  writeFileSync(join(rootPath, "milestones.migrating", "M001.md"), "legacy\n");
+  // Residual protocol nodes: empty DIRECTORIES at the journal-bound slots.
+  const quarantinePath = ".gsd-projection-remove-00000000-0000-0000-0000-00000000000a";
+  const guardPath = ".gsd-projection-exchange-00000000-0000-0000-0000-00000000000b";
+  mkdirSync(join(rootPath, quarantinePath));
+  mkdirSync(join(rootPath, guardPath));
+  assert.equal(openDatabase(join(rootPath, "gsd.db")), true);
+  const stat = lstatSync(rootPath, { bigint: true });
+  const handle = acquireProjectionRootIdentityLock(rootPath, stat.dev.toString(), stat.ino.toString());
+  let logicalIdentity: string;
+  let quarantineIdentity: string;
+  let guardIdentity: string;
+  try {
+    logicalIdentity = handle.pathIdentity("milestones.migrating");
+    quarantineIdentity = handle.pathIdentity(quarantinePath);
+    guardIdentity = handle.pathIdentity(guardPath);
+  } finally {
+    handle.close();
+  }
+  const journalRel = "migration/projection-mutations/00000000-0000-0000-0000-00000000000c.json";
+  writeFileSync(join(rootPath, journalRel), `${JSON.stringify({
+    logicalPath: "milestones.migrating",
+    operation: "remove-tree",
+    legacyCleanup: false,
+    content: null,
+    encoding: null,
+    temporaryPath: null,
+    temporaryIdentity: null,
+    replacementPath: null,
+    replacementIdentity: null,
+    quarantinePath,
+    quarantineIdentity: logicalIdentity,
+    placeholderIdentity: quarantineIdentity,
+    exchangeGuardPath: guardPath,
+    exchangeGuardIdentity: guardIdentity,
+    exchangeState: {
+      leftPath: "milestones.migrating",
+      rightPath: quarantinePath,
+      leftIdentity: logicalIdentity,
+      rightIdentity: quarantineIdentity,
+      guardPath,
+      guardIdentity,
+    },
+    replayFailureCount: null,
+  })}\n`);
+
+  const residuals = (): string[] => readdirSync(rootPath).filter((name) => name.startsWith(".gsd-projection-"));
+  // The first managed open converges instead of rethrowing the structural
+  // rejection every open (the field-report wedge).
+  loadManagedProjectionPaths(base);
+  assert.equal(existsSync(join(rootPath, journalRel)), false);
+  const evidence = loadUnboundProjectionEvidence(base);
+  // Every surviving residual protocol node is either gone or a retained,
+  // reviewable evidence row of its own on-disk kind — never an untracked
+  // artifact a later open would re-trip over.
+  for (const name of residuals()) {
+    assert.ok(
+      evidence.some((entry) => entry.evidencePath === name && entry.transition === "retained"),
+      `residual node ${name} is not retained evidence`,
+    );
+  }
+  // A second open neither rethrows nor re-generates anything.
+  const before = residuals();
+  loadManagedProjectionPaths(base);
+  assert.deepEqual(residuals(), before);
+  assert.deepEqual(loadUnboundProjectionEvidence(base).map((entry) => entry.evidencePath).sort(),
+    evidence.map((entry) => entry.evidencePath).sort());
 });
 
 // M001/S04 corrective (1): the copy-fallback deletion path removes protocol
