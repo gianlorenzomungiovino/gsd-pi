@@ -2892,6 +2892,23 @@ function moveEvidenceIntoGuard(
       : handle.prepareFileTemporary(paths.exchangePath, Buffer.alloc(0));
     persistResolvingEvidence(handle, evidence);
   }
+  // Windows rotation state (M001/S04 T17): the guard placeholder was renamed
+  // into the pivot — the guard path is missing while the pivot holds the
+  // journaled guard identity. That triple stays the native layer's to resume:
+  // the TS heal must not complete or consume the journaled exchange over it.
+  // Terminate with the identity contradiction and leave every journaled
+  // identity untouched, exactly as the pre-fix replay did when the engine
+  // refused the stale triple. The bounded escalation in the recovery loop
+  // keeps counting these refusals, so a store whose engine never resumes
+  // still converges through durable retirement instead of re-wedging.
+  if (resolution.guardIdentity !== null
+    && evidenceIntact
+    && guardIdentityNow === null
+    && pivotIdentity === resolution.guardIdentity) {
+    throw new Error(
+      "managed projection target identity changed; the engine-resumable rotation state is left untouched",
+    );
+  }
   const exchange = (): void => {
     handle.exchangePaths(
       evidence.evidencePath,
