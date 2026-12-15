@@ -969,7 +969,8 @@ function restoreFallbackProjectionTree(receipt: ManagedProjectionTreeShelterRece
 // database appearing mid-cleanup), then recursively removes the managed tree.
 function removeFallbackLegacyProjectionTree(targetRoot: string, logicalPath: string): void {
   const conflict = readFallbackUnboundProjectionEvidence(targetRoot)
-    .find((entry) => evidenceConflictsWithPath(entry, logicalPath));
+    .find((entry) => evidenceConflictsWithPath(entry, logicalPath)
+      && !recoveryEvidenceSupersededByRemoval(entry, logicalPath, "remove-tree"));
   if (conflict) {
     throw new Error(
       `managed projection target has unresolved recovery evidence: ${conflict.logicalPath} at ${conflict.evidencePath}; review it with /gsd doctor`,
@@ -1517,6 +1518,31 @@ function evidenceConflictsWithPath(
     || affects(evidence.evidencePath, evidence.scope);
 }
 
+// Flat-phase migration convergence (M001/S04 T13): when the removal targets
+// exactly the path a tree-scope recovery evidence record describes, the
+// removal supersedes that record and proceeds unjournaled through the
+// directory-aware plain removal path — the native exchange cannot settle the
+// residual protocol node shape the record points at ("expected a regular
+// file, found a directory"), and the record stays reviewable through /gsd
+// doctor over its own evidence node, a sibling of the target the removal never
+// touches (validation keeps quarantine evidence directories equal to the
+// record's). Fail-closed gating of that same path wedges the flat-phase
+// migration on every session start: the real store re-fires "unresolved
+// recovery evidence: milestones.migrating at a residual exchange node" forever,
+// because the retained record — the end state of the bounded replay escalation
+// (#2108 semantics) — keeps blocking the very tree it describes. Ancestor/
+// descendant conflicts, writes, and records whose bytes live under the target
+// keep the fail-closed gate.
+function recoveryEvidenceSupersededByRemoval(
+  evidence: UnboundProjectionEvidence,
+  logicalPath: string,
+  operation: "write" | "remove" | "remove-tree",
+): boolean {
+  if (operation === "write") return false;
+  if (evidence.scope !== "tree" || evidence.logicalPath !== logicalPath) return false;
+  return !evidence.evidencePath.startsWith(`${logicalPath}/`);
+}
+
 function validateMutation(value: unknown, targetRoot: string, path: string): PersistedManagedProjectionMutation {
   if (value === null || typeof value !== "object") throw new Error("managed projection mutation is invalid");
   const mutation = value as Record<string, unknown>;
@@ -1751,10 +1777,17 @@ function retainExchangeParticipants(
 function retireExchangeWithRetainedEvidence(
   handle: ProjectionRootIdentityLock,
   mutation: PersistedManagedProjectionMutation,
+  cause?: unknown,
 ): never {
   retainExchangeParticipants(handle, mutation);
   handle.removeFile(`${JOURNAL_LOGICAL_ROOT}/${basename(mutation.journalPath)}`);
-  throw new Error("managed projection target identity changed; recovery evidence retained");
+  // The stable retirement message stays byte-exact (isRetiredProjectionExchangeError
+  // matches on equality); the underlying native rejection rides along as `cause`
+  // so diagnostics can still name the node and the reason (M001/S04 T13).
+  throw new Error(
+    "managed projection target identity changed; recovery evidence retained",
+    cause === undefined ? undefined : { cause },
+  );
 }
 
 function reconcileProjectionExchange(
@@ -1902,7 +1935,7 @@ function retainFailedExchangeEvidence(
   // outer retry schedules keep ownership.
   if (!isDeterministicExchangeIdentityError(error)
     && !isStructuralProjectionRootError(error)) return;
-  retireExchangeWithRetainedEvidence(handle, mutation);
+  retireExchangeWithRetainedEvidence(handle, mutation, error);
 }
 
 function applyWriteMutation(
@@ -3860,12 +3893,23 @@ export function beginManagedProjectionMutation(
   try {
     recoverManagedProjectionMutations(target.targetRoot, handle);
     recoverEvidenceResolutions(handle);
-    const conflict = readUnboundProjectionEvidence(handle)
-      .find((entry) => evidenceConflictsWithPath(entry, target.logicalPath));
-    if (conflict) {
+    const conflicts = readUnboundProjectionEvidence(handle)
+      .filter((entry) => evidenceConflictsWithPath(entry, target.logicalPath));
+    const blocking = conflicts.find((entry) => !recoveryEvidenceSupersededByRemoval(entry, target.logicalPath, operation));
+    if (blocking) {
       throw new Error(
-        `managed projection target has unresolved recovery evidence: ${conflict.logicalPath} at ${conflict.evidencePath}; review it with /gsd doctor`,
+        `managed projection target has unresolved recovery evidence: ${blocking.logicalPath} at ${blocking.evidencePath}; review it with /gsd doctor`,
       );
+    }
+    // Superseded removal (M001/S04 T13): the retained tree-scope record
+    // describes exactly the tree this removal deletes. The native exchange
+    // cannot settle the residual protocol node shape the record points at, so
+    // the removal proceeds unjournaled through the directory-aware plain path
+    // instead of wedging: the record and its evidence bytes stay reviewable,
+    // and the caller falls back to removeProjectionTreeWithoutDatabaseSync.
+    if (conflicts.length > 0) {
+      handle.close();
+      return null;
     }
     // Obstruction gate: a write/remove target occupied by the wrong node kind
     // (e.g. a real directory where a file must land) must fail before the
@@ -4147,7 +4191,8 @@ export function removeLegacyProjectionTreeSync(targetRoot: string, directoryPath
     recoverManagedProjectionMutations(targetRoot, handle);
     recoverEvidenceResolutions(handle);
     const conflict = readUnboundProjectionEvidence(handle)
-      .find((entry) => evidenceConflictsWithPath(entry, logicalPath));
+      .find((entry) => evidenceConflictsWithPath(entry, logicalPath)
+        && !recoveryEvidenceSupersededByRemoval(entry, logicalPath, "remove-tree"));
     if (conflict) {
       throw new Error(
         `managed projection target has unresolved recovery evidence: ${conflict.logicalPath} at ${conflict.evidencePath}; review it with /gsd doctor`,
