@@ -490,7 +490,7 @@ const TEST_ENDPOINTS: Record<string, { url: string; method?: string; headers?: (
       "anthropic-version": "2023-06-01",
       "content-type": "application/json",
     }),
-    body: JSON.stringify({ model: "claude-sonnet-4-20250514", max_tokens: 1, messages: [{ role: "user", content: "hi" }] }),
+    body: JSON.stringify({ model: "claude-haiku-5-5", max_tokens: 1, messages: [{ role: "user", content: "hi" }] }),
   },
   openai: {
     url: "https://api.openai.com/v1/models",
@@ -711,7 +711,7 @@ export async function handleRotateKey(
   }
 
   // Show current key(s)
-  const currentDesc = apiKeyCreds.map((c) => maskKey(c.key)).join(", ");
+  const currentDesc = apiKeyCreds.map((c) => maskKey(c.key ?? "")).join(", ");
   ctx.ui.notify(`Current key${apiKeyCreds.length > 1 ? "s" : ""}: ${currentDesc}`, "info");
 
   // Prompt for new key
@@ -897,8 +897,9 @@ export function runKeyDoctor(auth: AuthStorage): DoctorFinding[] {
   for (const provider of PROVIDER_REGISTRY) {
     const creds = auth.getCredentialsForProvider(provider.id);
     for (const cred of creds) {
-      if (cred.type === "api_key" && (cred as ApiKeyCredential).key) {
+      if (cred.type === "api_key") {
         const key = (cred as ApiKeyCredential).key;
+        if (!key) continue;
         const existing = keyToProviders.get(key) ?? [];
         existing.push(provider.id);
         keyToProviders.set(key, existing);
